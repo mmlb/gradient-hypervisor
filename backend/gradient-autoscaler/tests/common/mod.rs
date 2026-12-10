@@ -48,6 +48,7 @@ pub fn connection(name: &str, gradient_url: &str, launcher: LauncherConfig) -> C
         projects: None,
         max_launches: 4,
         max_launches_per_kind: 2,
+        per_build: false,
         worker_substituters: vec!["https://cache.example.com".into()],
         worker_trusted_public_keys: vec!["cache.example.com-1:abc=".into()],
         worker_capabilities: Default::default(),

@@ -12,6 +12,16 @@ Starts temporary Gradient team workers when connected workers cannot handle wait
 - The service deletes the team worker of a launch after the launch ends, and only deletes workers it registered.
 - Two launches of one runner label or pool that end without their worker connecting within 30 minutes pause that label for 10 minutes.
 
+### One worker per build
+
+- With `perBuild` set on a connection, the service starts one worker for every build waiting in the queue, not one per missing capability.
+- Downloads and cache transfers use the `builtin` system and can run on any system. They need `workerCapabilities.network`, which is enabled by default. The service picks the cheapest allowed kind with room under its cap, even if `workerCapabilities.build` is disabled.
+- `maxLaunches` and `maxLaunchesPerKind` still cap the number of workers. Systems take turns, so one busy system does not use up the caps.
+- A connected worker does not count toward the queue, because with one build slot it is already busy with another build. Workers that have not connected yet do count.
+- GitHub Actions workers then start with `--build-max-concurrent 1`. For Kubernetes, set `maxJobs` to 1 on the pools.
+- Keep `idleTimeout` short so a worker exits soon after its build, and keep `catchUpInterval` short, because Gradient only sends `worker.demand` when no connected worker can take a build.
+- Needs a Gradient server that reports `queued_builds` in `/api/v1/teams/{team}/workers/demand`.
+
 ### Kubernetes
 
 - Each pool in `kubernetes.pools` is one kind of worker pod with its system, features, job slots, resources, node selector and tolerations.

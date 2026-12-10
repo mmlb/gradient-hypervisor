@@ -26,6 +26,10 @@ on:
       max_lifetime:
         type: string
         required: true
+      max_builds:
+        type: string
+        required: false
+        default: ""
       substituters:
         type: string
         required: false
@@ -50,6 +54,7 @@ jobs:
             extra-substituters = ${{ inputs.substituters }}
             extra-trusted-public-keys = ${{ inputs.trusted_public_keys }}
       - name: Run Gradient worker
+        shell: nix run github:NixOS/nixpkgs/55bfb4d7437bd4e09ab7cba58a43bd68eb310044#bash -- --noprofile --norc -e -o pipefail {0}
         env:
           AUTOSCALER_URL: ${{ inputs.autoscaler_url }}
           CONNECTION: ${{ inputs.connection }}
@@ -57,6 +62,7 @@ jobs:
           WORKER_FLAKE: ${{ inputs.worker_flake }}
           IDLE_TIMEOUT: ${{ inputs.idle_timeout }}
           MAX_LIFETIME: ${{ inputs.max_lifetime }}
+          MAX_BUILDS: ${{ inputs.max_builds }}
         run: |
           set -euo pipefail
           oidc=$(curl -sS --fail-with-body \
@@ -74,6 +80,10 @@ jobs:
           umask 077
           printf '%s:%s\n' "$team" "$token" > "$RUNNER_TEMP/peers"
           unset swap token oidc
+          slots=()
+          if [[ -n "$MAX_BUILDS" ]]; then
+            slots=(--build-max-concurrent "$MAX_BUILDS")
+          fi
           nix shell "$WORKER_FLAKE" -c gradient-worker \
             --server-url "$server_url" \
             --id "$worker_id" \
@@ -81,4 +91,5 @@ jobs:
             --base-dir "$RUNNER_TEMP/gradient-worker" \
             --gcroots-dir "" \
             --idle-timeout "$IDLE_TIMEOUT" \
-            --max-lifetime "$MAX_LIFETIME"
+            --max-lifetime "$MAX_LIFETIME" \
+            "${slots[@]}"

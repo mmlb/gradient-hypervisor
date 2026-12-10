@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub const BUILTIN_SYSTEM: &str = "builtin";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub systems: Vec<String>,
@@ -37,20 +39,20 @@ pub fn apply_learned(kinds: &mut [Kind], label: &str, profile: Profile) {
 }
 
 pub fn covers(profile: &Profile, system: &str, required: &[String]) -> bool {
-    profile.systems.iter().any(|s| s == system)
+    (system == BUILTIN_SYSTEM || profile.systems.iter().any(|s| s == system))
         && required
             .iter()
             .all(|feature| profile.features.contains(feature))
 }
 
 pub fn cheapest<'a>(
-    kinds: &'a [Kind],
+    kinds: impl IntoIterator<Item = &'a Kind>,
     allowed: &[String],
     system: &str,
     required: &[String],
 ) -> Option<&'a Kind> {
     kinds
-        .iter()
+        .into_iter()
         .filter(|kind| allowed.contains(&kind.label))
         .filter(|kind| {
             kind.profile

@@ -1,4 +1,5 @@
 use crate::config::WorkerCapabilities;
+use crate::kinds::BUILTIN_SYSTEM;
 use crate::rest::send;
 use reqwest::{Client, Method};
 use serde::de::DeserializeOwned;
@@ -20,12 +21,22 @@ pub struct TeamDemand {
     pub network: u32,
     pub secrets: u32,
     pub eval: u32,
+    /// Every build waiting for a free worker slot, by system and features.
+    /// Older Gradient servers leave it out.
+    #[serde(default)]
+    pub queued_builds: Vec<UnmetRequirement>,
 }
 
 impl TeamDemand {
     pub fn restricted_to(mut self, caps: WorkerCapabilities) -> Self {
-        if !caps.build {
-            self.builds.clear();
+        for builds in [&mut self.builds, &mut self.queued_builds] {
+            builds.retain(|requirement| {
+                if requirement.architecture == BUILTIN_SYSTEM {
+                    caps.network
+                } else {
+                    caps.build
+                }
+            });
         }
         for (enabled, count) in [
             (caps.network, &mut self.network),
@@ -285,6 +296,11 @@ mod tests {
                 required_features: vec![],
                 build_count: 4,
             }],
+            queued_builds: vec![UnmetRequirement {
+                architecture: "x86_64-linux".into(),
+                required_features: vec![],
+                build_count: 9,
+            }],
         };
         assert_eq!(
             demand.clone().restricted_to(WorkerCapabilities::default()),
@@ -323,5 +339,39 @@ mod tests {
             }),
             TeamDemand::default()
         );
+    }
+
+    #[test]
+    fn builtin_demand_requires_network_instead_of_build_capability() {
+        let builtin = UnmetRequirement {
+            architecture: "builtin".into(),
+            required_features: vec![],
+            build_count: 2,
+        };
+        let build = UnmetRequirement {
+            architecture: "x86_64-linux".into(),
+            required_features: vec![],
+            build_count: 3,
+        };
+        let demand = TeamDemand {
+            builds: vec![builtin.clone(), build.clone()],
+            queued_builds: vec![builtin.clone(), build.clone()],
+            ..TeamDemand::default()
+        };
+
+        for (can_build, network, expected) in [
+            (true, true, vec![builtin.clone(), build.clone()]),
+            (true, false, vec![build]),
+            (false, true, vec![builtin]),
+            (false, false, vec![]),
+        ] {
+            let restricted = demand.clone().restricted_to(WorkerCapabilities {
+                build: can_build,
+                network,
+                ..Default::default()
+            });
+            assert_eq!(restricted.builds, expected);
+            assert_eq!(restricted.queued_builds, expected);
+        }
     }
 }

@@ -19,6 +19,7 @@ pub async fn scale(svc: &Arc<ConnectionService>) -> anyhow::Result<()> {
         allowed: svc.launcher.allowed_kinds(),
         max_launches: conn.max_launches,
         max_launches_per_kind: conn.max_launches_per_kind,
+        per_build: conn.per_build,
     };
     let plan = plan(&demand, &open, &kinds, &limits, &backoff);
 

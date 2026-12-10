@@ -5,7 +5,7 @@ use gradient_autoscaler::scaler::scale;
 use gradient_autoscaler::state::{Launch, LaunchState};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn demand(server: &MockServer, builds: Value) {
@@ -62,6 +62,7 @@ async fn scale_dispatches_and_records_the_launch() {
     assert_eq!(body["ref"], "trunk");
     assert_eq!(body["inputs"]["launch_id"], launch.id.to_string());
     assert_eq!(body["inputs"]["runs_on"], r#"["ubuntu-latest"]"#);
+    assert!(body["inputs"].get("max_builds").is_none());
     assert_eq!(body["inputs"]["substituters"], "https://cache.example.com");
     assert_eq!(
         body["inputs"]["autoscaler_url"],
@@ -120,5 +121,63 @@ async fn scale_does_not_launch_for_only_disabled_roles() {
         scale(&svc).await.unwrap();
         assert!(svc.state.open_launches("ops").await.unwrap().is_empty());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn builtin_queue_launches_only_when_network_is_enabled() {
+    for (build, network) in [(true, true), (true, false), (false, true), (false, false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/teams/ops/workers/demand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": {
+                    "builds": [], "network": 0, "secrets": 0, "eval": 0,
+                    "queued_builds": [{
+                        "architecture": "builtin", "required_features": [], "build_count": 1
+                    }]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let expected = u64::from(network);
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/runners"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "default_branch": "trunk", "private": true, "owner": { "type": "Organization" }
+            })))
+            .expect(expected)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/repos/acme/runners/actions/workflows/gradient-worker.yml/dispatches",
+            ))
+            .and(body_partial_json(
+                json!({ "inputs": { "max_builds": "1" } }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "workflow_run_id": 77 })),
+            )
+            .expect(expected)
+            .mount(&server)
+            .await;
+        let mut svc = common::github_service(&server.uri()).await;
+        let conn = &mut Arc::get_mut(&mut svc).unwrap().conn;
+        conn.per_build = true;
+        conn.worker_capabilities = WorkerCapabilities {
+            build,
+            network,
+            ..Default::default()
+        };
+
+        scale(&svc).await.unwrap();
+
+        let launches = svc.state.open_launches("ops").await.unwrap();
+        assert_eq!(launches.len(), usize::from(network));
+        if network {
+            assert_eq!(launches[0].label, "ubuntu-latest");
+        }
     }
 }

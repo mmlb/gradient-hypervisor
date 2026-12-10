@@ -30,6 +30,7 @@ pub struct Connection {
     pub projects: Option<Vec<String>>,
     pub max_launches: u32,
     pub max_launches_per_kind: u32,
+    pub per_build: bool,
     pub worker_substituters: Vec<String>,
     pub worker_trusted_public_keys: Vec<String>,
     pub worker_capabilities: WorkerCapabilities,
@@ -134,6 +135,8 @@ struct ConnectionFields {
     #[serde(default = "default_max_launches_per_kind")]
     max_launches_per_kind: u32,
     #[serde(default)]
+    per_build: bool,
+    #[serde(default)]
     worker_substituters: Vec<String>,
     #[serde(default)]
     worker_trusted_public_keys: Vec<String>,
@@ -223,6 +226,7 @@ impl TryFrom<ConnectionFields> for Connection {
             projects: fields.projects,
             max_launches: fields.max_launches,
             max_launches_per_kind: fields.max_launches_per_kind,
+            per_build: fields.per_build,
             worker_substituters: fields.worker_substituters,
             worker_trusted_public_keys: fields.worker_trusted_public_keys,
             worker_capabilities: fields.worker_capabilities,

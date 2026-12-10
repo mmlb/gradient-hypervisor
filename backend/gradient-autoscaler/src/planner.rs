@@ -1,7 +1,7 @@
 use crate::gradient::TeamDemand;
 use crate::kinds::{Kind, cheapest, covers};
-use crate::state::{Launch, State};
-use std::collections::{HashMap, HashSet};
+use crate::state::{Launch, LaunchState, State};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -22,6 +22,8 @@ pub struct Limits {
     pub allowed: Vec<String>,
     pub max_launches: u32,
     pub max_launches_per_kind: u32,
+    /// Start one worker per queued build instead of one per missing system or feature.
+    pub per_build: bool,
 }
 
 struct Planner<'a> {
@@ -43,8 +45,16 @@ pub fn plan(
     backoff: &HashSet<String>,
 ) -> Plan {
     let mut planner = Planner::new(open, kinds, limits, backoff);
-    for requirement in demand.builds.iter().filter(|r| r.build_count > 0) {
-        planner.cover_build(&requirement.architecture, &requirement.required_features);
+    if limits.per_build {
+        planner.cover_each_build(demand);
+    } else {
+        for requirement in demand.builds.iter().filter(|r| r.build_count > 0) {
+            planner.cover_build(
+                &requirement.architecture,
+                &requirement.required_features,
+                |_| true,
+            );
+        }
     }
 
     if demand.network > 0 || demand.secrets > 0 || demand.eval > 0 {
@@ -114,9 +124,17 @@ impl<'a> Planner<'a> {
             .collect()
     }
 
-    fn cover_build(&mut self, system: &str, features: &[String]) {
+    /// Covers one build with an open launch that `can_take` accepts, or with a new launch.
+    /// Returns false once the caps stop new launches or no allowed kind covers the build.
+    fn cover_build(
+        &mut self,
+        system: &str,
+        features: &[String],
+        can_take: fn(&Launch) -> bool,
+    ) -> bool {
         let covering_open = (0..self.open.len()).find(|&i| {
             !self.used[i]
+                && can_take(&self.open[i])
                 && self
                     .kind(&self.open[i].label)
                     .and_then(|kind| kind.profile.as_ref())
@@ -124,17 +142,54 @@ impl<'a> Planner<'a> {
         });
         if let Some(i) = covering_open {
             self.used[i] = true;
-            return;
+            return true;
         }
         let launchable = self.launchable();
-        if let Some(kind) = cheapest(&launchable, &self.limits.allowed, system, features) {
-            self.try_launch(&kind.label, self.limits.max_launches_per_kind);
-            return;
+        let available = launchable.iter().filter(|kind| {
+            self.per_label.get(&kind.label).copied().unwrap_or(0)
+                < self.limits.max_launches_per_kind
+        });
+        if let Some(kind) = cheapest(available, &self.limits.allowed, system, features) {
+            return self.try_launch(&kind.label, self.limits.max_launches_per_kind);
         }
-        if !self.cover_with_trial(&launchable) {
-            self.plan
-                .uncovered
-                .push((system.to_owned(), features.to_vec()));
+        if cheapest(&launchable, &self.limits.allowed, system, features).is_some() {
+            return false;
+        }
+        if self.cover_with_trial(&launchable) {
+            return true;
+        }
+        self.plan
+            .uncovered
+            .push((system.to_owned(), features.to_vec()));
+        false
+    }
+
+    /// Gives every waiting build its own worker, up to the caps.
+    /// A connected worker does not count, because with one build slot it is already busy with another build.
+    /// The planner takes one build of each system and feature set in turn, so one busy system does not use up the caps.
+    fn cover_each_build(&mut self, demand: &TeamDemand) {
+        let mut waiting: BTreeMap<(String, Vec<String>), u32> = BTreeMap::new();
+        for requirement in &demand.queued_builds {
+            let mut features = requirement.required_features.clone();
+            features.sort();
+            let count = waiting
+                .entry((requirement.architecture.clone(), features))
+                .or_default();
+            *count = (*count).max(requirement.build_count);
+        }
+
+        let not_connected = |launch: &Launch| launch.state != LaunchState::Connected;
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            for ((system, features), count) in waiting.iter_mut().filter(|(_, c)| **c > 0) {
+                if self.cover_build(system, features, not_connected) {
+                    *count -= 1;
+                    progressed = true;
+                } else {
+                    *count = 0;
+                }
+            }
         }
     }
 
@@ -223,6 +278,7 @@ mod tests {
             allowed: vec!["ubuntu-latest".into(), "ubuntu-24.04-arm".into()],
             max_launches: 4,
             max_launches_per_kind: 2,
+            per_build: false,
         }
     }
 
@@ -239,6 +295,7 @@ mod tests {
             network: 0,
             secrets: 0,
             eval: 0,
+            queued_builds: vec![],
         }
     }
 
@@ -395,6 +452,213 @@ mod tests {
         let trial = [open("rack-1", 9, LaunchState::Queued)];
         let second = plan(&demand, &trial, &kinds, &limits, &no_backoff());
         assert!(second.launch.is_empty() && second.cancel.is_empty());
+    }
+
+    fn queued(requirements: &[(&str, &[&str], u32)]) -> TeamDemand {
+        TeamDemand {
+            queued_builds: requirements
+                .iter()
+                .map(|(system, features, count)| UnmetRequirement {
+                    architecture: (*system).into(),
+                    required_features: features.iter().map(|f| (*f).into()).collect(),
+                    build_count: *count,
+                })
+                .collect(),
+            ..TeamDemand::default()
+        }
+    }
+
+    fn per_build(max_launches: u32, max_launches_per_kind: u32) -> Limits {
+        Limits {
+            max_launches,
+            max_launches_per_kind,
+            per_build: true,
+            ..limits()
+        }
+    }
+
+    #[test]
+    fn per_build_launches_one_worker_per_queued_build() {
+        let demand = queued(&[("x86_64-linux", &[], 3)]);
+        let plan = plan(
+            &demand,
+            &[],
+            &standard_kinds(),
+            &per_build(10, 10),
+            &no_backoff(),
+        );
+        assert_eq!(plan.launch, ["ubuntu-latest"; 3]);
+    }
+
+    #[test]
+    fn builtin_uses_the_cheapest_allowed_kind_on_any_system() {
+        let mut kinds = standard_kinds();
+        kinds.reverse();
+        for (allowed, expected) in [
+            (vec!["macos-latest", "ubuntu-latest"], "ubuntu-latest"),
+            (vec!["macos-latest"], "macos-latest"),
+            (vec!["ubuntu-24.04-arm"], "ubuntu-24.04-arm"),
+        ] {
+            let limits = Limits {
+                allowed: allowed.into_iter().map(str::to_owned).collect(),
+                ..per_build(10, 10)
+            };
+            let demand = queued(&[("builtin", &[], 2)]);
+            let plan = plan(&demand, &[], &kinds, &limits, &no_backoff());
+            assert_eq!(plan.launch, [expected; 2]);
+            assert!(plan.uncovered.is_empty());
+        }
+    }
+
+    #[test]
+    fn builtin_reuses_pending_workers_across_systems() {
+        let launches = [
+            open("ubuntu-latest", 1, LaunchState::Connected),
+            open("ubuntu-latest", 2, LaunchState::Queued),
+            open("ubuntu-24.04-arm", 3, LaunchState::Running),
+            open("macos-latest", 4, LaunchState::Dispatched),
+        ];
+        let demand = queued(&[("builtin", &[], 4)]);
+        let plan = plan(
+            &demand,
+            &launches,
+            &standard_kinds(),
+            &per_build(10, 10),
+            &no_backoff(),
+        );
+        assert_eq!(plan.launch, ["ubuntu-latest"]);
+        assert!(plan.cancel.is_empty() && plan.uncovered.is_empty());
+    }
+
+    #[test]
+    fn builtin_uses_the_next_kind_at_its_cap_and_stops_at_the_total_cap() {
+        for (max_launches, expected_arm) in [(3, 1), (10, 2)] {
+            let demand = queued(&[("builtin", &[], 20)]);
+            let plan = plan(
+                &demand,
+                &[],
+                &standard_kinds(),
+                &per_build(max_launches, 2),
+                &no_backoff(),
+            );
+            let per = |label: &str| plan.launch.iter().filter(|l| *l == label).count();
+            assert_eq!(per("ubuntu-latest"), 2);
+            assert_eq!(per("ubuntu-24.04-arm"), expected_arm);
+            assert_eq!(plan.launch.len(), 2 + expected_arm);
+            assert!(plan.uncovered.is_empty());
+        }
+    }
+
+    #[test]
+    fn builtin_skips_backed_off_kinds() {
+        let demand = queued(&[("builtin", &[], 1)]);
+        let backoff = HashSet::from(["ubuntu-latest".to_string()]);
+        let plan = plan(
+            &demand,
+            &[],
+            &standard_kinds(),
+            &per_build(10, 10),
+            &backoff,
+        );
+        assert_eq!(plan.launch, ["ubuntu-24.04-arm"]);
+        assert!(plan.uncovered.is_empty());
+    }
+
+    #[test]
+    fn per_build_stops_at_the_caps_and_shares_them_between_systems() {
+        let demand = queued(&[("x86_64-linux", &[], 20), ("aarch64-linux", &[], 20)]);
+        let plan = plan(
+            &demand,
+            &[],
+            &standard_kinds(),
+            &per_build(5, 4),
+            &no_backoff(),
+        );
+        let per = |label: &str| plan.launch.iter().filter(|l| *l == label).count();
+        assert_eq!(plan.launch.len(), 5);
+        assert_eq!((per("ubuntu-latest"), per("ubuntu-24.04-arm")), (2, 3));
+        assert!(plan.uncovered.is_empty());
+    }
+
+    #[test]
+    fn per_build_counts_only_workers_that_have_not_connected() {
+        let launches = [
+            open("ubuntu-latest", 1, LaunchState::Connected),
+            open("ubuntu-latest", 2, LaunchState::Queued),
+            open("ubuntu-latest", 3, LaunchState::Running),
+        ];
+        let demand = queued(&[("x86_64-linux", &[], 4)]);
+        let plan = plan(
+            &demand,
+            &launches,
+            &standard_kinds(),
+            &per_build(10, 10),
+            &no_backoff(),
+        );
+        assert_eq!(plan.launch, ["ubuntu-latest"; 2]);
+        assert!(plan.cancel.is_empty());
+    }
+
+    #[test]
+    fn per_build_cancels_queued_launches_once_the_queue_drains() {
+        let launches = [
+            open("ubuntu-latest", 1, LaunchState::Queued),
+            open("ubuntu-latest", 2, LaunchState::Queued),
+        ];
+        let demand = queued(&[("x86_64-linux", &[], 1)]);
+        let plan = plan(
+            &demand,
+            &launches,
+            &standard_kinds(),
+            &per_build(10, 10),
+            &no_backoff(),
+        );
+        assert!(plan.launch.is_empty());
+        assert_eq!(plan.cancel, [launches[1].id]);
+    }
+
+    #[test]
+    fn per_build_uses_queue_count_instead_of_unmet_count() {
+        let mut demand = queued(&[("x86_64-linux", &["kvm"], 2)]);
+        demand.builds = builds(&[("x86_64-linux", &["kvm"]), ("aarch64-linux", &[])]).builds;
+        let plan = plan(
+            &demand,
+            &[],
+            &standard_kinds(),
+            &per_build(10, 10),
+            &no_backoff(),
+        );
+        assert_eq!(plan.launch, ["ubuntu-latest"; 2]);
+        assert!(plan.uncovered.is_empty());
+    }
+
+    #[test]
+    fn per_build_cancels_launches_when_only_unmet_builds_remain() {
+        let launches = [open("ubuntu-latest", 1, LaunchState::Queued)];
+        let demand = builds(&[("x86_64-linux", &[])]);
+        let plan = plan(
+            &demand,
+            &launches,
+            &standard_kinds(),
+            &per_build(10, 10),
+            &no_backoff(),
+        );
+        assert!(plan.launch.is_empty());
+        assert_eq!(plan.cancel, [launches[0].id]);
+    }
+
+    #[test]
+    fn per_build_reports_an_uncovered_system_once() {
+        let demand = queued(&[("aarch64-darwin", &[], 5)]);
+        let plan = plan(
+            &demand,
+            &[],
+            &standard_kinds(),
+            &per_build(10, 10),
+            &no_backoff(),
+        );
+        assert!(plan.launch.is_empty());
+        assert_eq!(plan.uncovered, [("aarch64-darwin".to_string(), vec![])]);
     }
 
     #[tokio::test]

@@ -92,6 +92,7 @@ mod tests {
             worker_flake: String::new(),
             idle_timeout: 0,
             max_lifetime: 0,
+            max_builds: Some(1),
             substituters: String::new(),
             trusted_public_keys: String::new(),
         }

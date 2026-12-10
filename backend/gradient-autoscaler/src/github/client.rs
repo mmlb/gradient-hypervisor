@@ -27,6 +27,8 @@ pub struct DispatchInputs {
     pub worker_flake: String,
     pub idle_timeout: u64,
     pub max_lifetime: u64,
+    /// Build slots of the worker, or `None` for the worker's own default.
+    pub max_builds: Option<u32>,
     pub substituters: String,
     pub trusted_public_keys: String,
 }
@@ -120,7 +122,7 @@ struct SelfHostedRunners {
 
 impl DispatchInputs {
     pub(crate) fn as_json(&self) -> serde_json::Value {
-        json!({
+        let mut inputs = json!({
             "runs_on": self.runs_on,
             "autoscaler_url": self.autoscaler_url,
             "connection": self.connection,
@@ -130,7 +132,11 @@ impl DispatchInputs {
             "max_lifetime": self.max_lifetime.to_string(),
             "substituters": self.substituters,
             "trusted_public_keys": self.trusted_public_keys,
-        })
+        });
+        if let Some(max_builds) = self.max_builds {
+            inputs["max_builds"] = json!(max_builds.to_string());
+        }
+        inputs
     }
 }
 

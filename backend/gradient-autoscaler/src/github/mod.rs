@@ -100,6 +100,7 @@ impl GitHubLauncher {
             worker_flake: worker_flake.to_owned(),
             idle_timeout: svc.conn.idle_timeout,
             max_lifetime: svc.conn.max_lifetime,
+            max_builds: svc.conn.per_build.then_some(1),
             substituters: svc.conn.worker_substituters.join(" "),
             trusted_public_keys: svc.conn.worker_trusted_public_keys.join(" "),
         };

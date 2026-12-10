@@ -252,6 +252,17 @@ let
         description = "Maximum number of workers per runner label or pool that are pending or running at the same time.";
       };
 
+      perBuild = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Start one worker for each queued build instead of one worker per missing system or feature.
+          {option}`${option "maxLaunches"}` and {option}`${option "maxLaunchesPerKind"}` still cap the number of workers.
+          GitHub Actions workers then take one build at a time.
+          Needs a Gradient server that reports `queued_builds` in its worker demand.
+        '';
+      };
+
       workerSubstituters = mkOption {
         type = types.listOf types.str;
         default = [ ];
@@ -329,7 +340,7 @@ let
     connections = mapAttrsToList (name: connection: {
       inherit name;
       inherit (connection)
-        gradientUrl team projects maxLaunches maxLaunchesPerKind
+        gradientUrl team projects maxLaunches maxLaunchesPerKind perBuild
         workerSubstituters workerTrustedPublicKeys workerCapabilities idleTimeout maxLifetime;
       apiKeyFile = "${credentialsDir}/${name}-api-key";
     } // launcherConfig name connection) cfg.connections;
